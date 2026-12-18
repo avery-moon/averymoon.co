@@ -136,6 +136,33 @@ jobs:
               await test('Essay text size','/research-writing/class-belonging-american-dream/',width,async p=>{await pressed(p,'#size');await click(p,'#size');check(await p.locator('#size').getAttribute('aria-pressed')==='false','Size not reset')});
               await test('Bootcamp exercise','/built-systems/operational-quality-bootcamps/',width,async p=>{for(let i=1;i>=0;i--)await pressed(p,'button[onclick="window.selectExercise('+i+')"]')});
             }
+            for(const width of [390,768,1440]){
+              await test('Responsive Contents','/built-systems/material-procurement-planning/',width,async p=>{
+                const d=p.locator('details.responsive-contents').first();
+                await d.waitFor({state:'visible'});
+                const summary=d.locator('summary');
+                if(width<=900){
+                  check(!(await d.evaluate(e=>e.open)),'Contents should start closed');
+                  await summary.click();check(await d.evaluate(e=>e.open),'Contents did not open');
+                  const link=d.locator('a[href^="#"]').first();
+                  const hash=await link.getAttribute('href');
+                  await link.click();check(!(await d.evaluate(e=>e.open)),'Contents did not close after selection');
+                  check(new URL(p.url()).hash===hash,'Section navigation failed');
+                  await summary.click();await summary.click();check(!(await d.evaluate(e=>e.open)),'Manual collapse failed');
+                }else{check(await d.evaluate(e=>e.open),'Desktop contents not open');check(await summary.isHidden(),'Desktop summary visible');}
+              });
+              await test('Research wheel enlarged hit targets','/research-writing/',width,async p=>{
+                const markers=p.locator('.wheel-wrap circle.marker');
+                check(await markers.count()>0,'No wheel markers');
+                for(const id of ['hog','school','identity','burn']){
+                  const marker=p.locator('.wheel-wrap circle.marker[data-id="'+id+'"]');
+                  await marker.scrollIntoViewIfNeeded();
+                  const point=await marker.evaluate(e=>{const hit=e.previousElementSibling;if(!hit||hit.getAttribute('r')!=='20')throw Error('Missing enlarged target');const pt=e.ownerSVGElement.createSVGPoint();pt.x=Number(e.getAttribute('cx'))+14;pt.y=Number(e.getAttribute('cy'));const xy=pt.matrixTransform(e.getScreenCTM());if(document.elementFromPoint(xy.x,xy.y)!==hit)throw Error('Enlarged target obstructed');return {x:xy.x,y:xy.y}});
+                  await p.mouse.click(point.x,point.y);
+                  check(await marker.evaluate(e=>e.classList.contains('selected')),'Off-center click did not select '+id);
+                }
+              });
+            }
             for(const {route} of JSON.parse(fs.readFileSync('migration-manifest.json','utf8'))){
               await test('Local downloads and section targets '+route,route,1440,async p=>{
                 const links=await p.locator('a[href]').evaluateAll(es=>es.map(e=>e.getAttribute('href')));
