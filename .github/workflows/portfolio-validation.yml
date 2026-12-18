@@ -65,10 +65,12 @@ jobs:
           print('PASS sitemap and robots; verified',len(rows),'routes')
           PY
       - name: Install browser QA dependencies
+        if: success() || failure()
         run: |
           npm install --no-save playwright
           npx playwright install --with-deps chromium
       - name: Responsive browser QA
+        if: success() || failure()
         run: |
           mkdir -p qa
           node --input-type=module <<'JS'
