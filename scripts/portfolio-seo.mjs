@@ -62,7 +62,7 @@ const tags=['<title>'+esc(title)+'</title>',meta('description',description),'<li
 let count=0;
 const updated=html.replace(/<head\b[^>]*>[\s\S]*?<\/head>/i,head=>{count++;return head.replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi,'').replace(/<meta\b[^>]*>/gi,tag=>/\b(?:name|property)\s*=\s*["'](?:description|og:[^"']+|twitter:[^"']+|citation_[^"']+)["']/i.test(tag)?'':tag).replace(/<link\b[^>]*>/gi,tag=>/\brel\s*=\s*["']canonical["']/i.test(tag)?'':tag).replace(/<\/head>/i,tags+'\n</head>');});
 if(count!==1)throw Error('Missing head: '+route);
-await writeFile(file,updated);
+await writeFile(file,updated.replace(/<\/head>/i, '<link rel="stylesheet" href="/responsive-refinements.css">\n</head>'));
 }
 logger.info('Applied metadata to '+rows.length+' portfolio routes');
 }}};}
