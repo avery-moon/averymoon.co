@@ -1,0 +1,201 @@
+name: Portfolio validation
+on:
+  push:
+    branches: [portfolio-redesign]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Verify compiled SEO
+        run: |
+          python - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          class Head(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.head=False
+                  self.tags={}
+                  self.ld=False
+                  self.schemas=[]
+              def handle_starttag(self, tag, attrs):
+                  a=dict(attrs)
+                  if tag=='head': self.head=True
+                  if not self.head: return
+                  key= a.get('name',a.get('property')) if tag=='meta' else 'canonical' if tag=='link' and a.get('rel')=='canonical' else 'title' if tag=='title' else None
+                  if key: self.tags.setdefault(key,[]).append(a.get('content',a.get('href','')))
+                  if tag=='script' and a.get('type')=='application/ld+json': self.ld=True
+              def handle_endtag(self,tag):
+                  if tag=='head': self.head=False
+                  if tag=='script': self.ld=False
+              def handle_data(self,data):
+                  if self.ld: self.schemas.append(json.loads(data))
+          rows=json.load(open('migration-manifest.json'))
+          urls=set()
+          for row in rows:
+              route=row['route']
+              url='https://averymoon.co'+route
+              urls.add(url)
+              p=Head()
+              p.feed((pathlib.Path('dist')/route.strip('/')/'index.html').read_text())
+              for key in ['title','description','canonical','og:title','og:description','og:url','og:image','og:type','og:site_name','twitter:card','twitter:title','twitter:description','twitter:image']:
+                  assert len(p.tags.get(key,[]))==1,(route,key,p.tags.get(key))
+                  if key!='title': assert p.tags[key][0],(route,key)
+              assert p.tags['canonical']==[url] and p.tags['og:url']==[url],route
+              assert p.tags['og:image']==[row['social']] and p.tags['twitter:image']==[row['social']],route
+              import struct
+              img=pathlib.Path('dist')/row['social'].removeprefix('https://averymoon.co/')
+              with img.open('rb') as f: header=f.read(24)
+              assert header[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',header[16:24])==(1200,630),(route,img)
+              assert p.schemas,route
+              assert not any('noindex' in x.lower() for x in p.tags.get('robots',[])),route
+              print('PASS',route)
+          root=ET.parse('dist/sitemap.xml').getroot()
+          assert {x.text for x in root.findall('.//{http://www.sitemaps.org/schemas/sitemap/0.9}loc')}==urls
+          assert 'Sitemap: https://averymoon.co/sitemap.xml' in pathlib.Path('dist/robots.txt').read_text()
+          print('PASS sitemap and robots; verified',len(rows),'routes')
+          PY
+      - name: Install browser QA dependencies
+        if: success() || failure()
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Responsive browser QA
+        if: success() || failure()
+        run: |
+          mkdir -p qa
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import fs from 'node:fs';
+          import {spawn} from 'node:child_process';
+          const server=spawn('python',['-m','http.server','4173','--directory','dist'],{stdio:'ignore'});
+          const browser=await chromium.launch({args:['--no-sandbox']});
+          const results=[];
+          try {
+            await new Promise(r=>setTimeout(r,1500));
+            for(const {route} of JSON.parse(fs.readFileSync('migration-manifest.json','utf8'))) {
+              for(const width of [390,768,1440]) {
+                const page=await browser.newPage({viewport:{width,height:900}});
+                const errors=[];
+                page.on('pageerror',e=>errors.push(e.message));
+                try {
+                  const response=await page.goto('http://localhost:4173'+route,{waitUntil:'domcontentloaded',timeout:30000});
+                  await page.waitForTimeout(400);
+                  const metrics=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth>innerWidth+2,brokenImages:[...document.images].filter(i=>i.complete&&!i.naturalWidth).map(i=>i.getAttribute('src')),links:[...document.querySelectorAll('a[href]')].map(a=>a.getAttribute('href')).filter(h=>h.startsWith('/')&&!h.startsWith('//'))}));
+                  const brokenLinks=metrics.links.filter(h=>{const p=h.split(/[?#]/)[0];return p&&!fs.existsSync('dist'+p)&&!fs.existsSync('dist'+p+'/index.html')});
+                  results.push({route,width,status:response.status(),overflow:metrics.overflow,brokenImages:metrics.brokenImages,brokenLinks,errors});
+                  await page.screenshot({path:'qa/'+(route.replaceAll('/','-')||'home')+width+'.png'});
+                } catch(e){results.push({route,width,errors:[e.message]});}
+                finally {await page.close();}
+              }
+            }
+          } finally {await browser.close();server.kill();}
+          fs.writeFileSync('qa/results.json',JSON.stringify(results,null,2));
+          console.log(JSON.stringify(results.filter(r=>r.status!==200||r.overflow||r.errors.length||r.brokenImages?.length||r.brokenLinks?.length),null,2));
+          console.log('Browser checks:',results.length);
+          JS
+      - name: Functional browser QA
+        if: success() || failure()
+        run: |
+          mkdir -p qa
+          node --input-type=module <<'JS'
+          import {chromium} from 'playwright';
+          import fs from 'node:fs';
+          import {spawn} from 'node:child_process';
+          const server=spawn('python',['-m','http.server','4174','--directory','dist'],{stdio:'ignore'});
+          const browser=await chromium.launch({args:['--no-sandbox']});
+          const base='http://localhost:4174', results=[];
+          async function test(name,route,width,fn){
+            const page=await browser.newPage({viewport:{width,height:900}});
+            const errors=[];page.on('pageerror',e=>errors.push(e.message));
+            try{await page.goto(base+route,{waitUntil:'domcontentloaded'});await fn(page);if(errors.length)throw Error(errors.join('; '));results.push({name,width,status:'pass'});}
+            catch(e){results.push({name,width,status:'fail',error:e.message});}
+            finally{await page.close();}
+          }
+          const check=(v,msg)=>{if(!v)throw Error(msg)};
+          const click=async(p,s)=>{await p.locator(s).first().click({timeout:5000});};
+          const pressed=async(p,s)=>{await click(p,s);check(await p.locator(s).first().getAttribute('aria-pressed')==='true','Selection not activated: '+s)};
+          try{
+            await new Promise(r=>setTimeout(r,1200));
+            for(const width of [390,768,1440]){
+              await test('Work system selector','/built-systems/',width,async p=>{for(let i=0;i<6;i++)await pressed(p,'button[data-index="'+i+'"]')});
+              await test('Research categories','/research-writing/',width,async p=>{for(const c of ['Geography','Culture','All','Environment']){const s='button[data-cat="'+c+'"]';await click(p,s);check(await p.locator(s).evaluate(e=>e.classList.contains('active')),'Category not active')}});
+              await test('Workforce lookup and slider','/built-systems/workforce-capability-planning/',width,async p=>{for(const m of ['skill','transcript','employee'])await pressed(p,'button[data-lookup="'+m+'"]');await p.locator('#compareSlider').fill('80');check(await p.locator('#compareSlider').inputValue()==='80','Slider not updated')});
+              await test('Language switching','/built-systems/multilingual-visual-guides/',width,async p=>{for(const m of ['fr','ht','es'])await pressed(p,'#'+m)});
+              await test('Curriculum page turning','/selected-projects/latino-family-center/',width,async p=>{await click(p,'button[data-season="1"]');await click(p,'#booknext');await click(p,'#bookprev')});
+              await test('Rainier controls','/research-writing/mount-rainier-wildflowers/',width,async p=>{await click(p,'button[data-period="2013-2019"]');check(await p.locator('button[data-period="2013-2019"]').evaluate(e=>e.classList.contains('active')),'Period not active');await p.locator('#showTrend').uncheck();await p.locator('#showTrend').check()});
+              await test('Essay text size','/research-writing/class-belonging-american-dream/',width,async p=>{await pressed(p,'#size');await click(p,'#size');check(await p.locator('#size').getAttribute('aria-pressed')==='false','Size not reset')});
+              await test('Bootcamp exercise','/built-systems/operational-quality-bootcamps/',width,async p=>{for(let i=1;i>=0;i--)await pressed(p,'button[onclick="window.selectExercise('+i+')"]')});
+            }
+            for(const width of [390,768,1440]){
+              await test('Responsive Contents','/built-systems/material-procurement-planning/',width,async p=>{
+                const d=p.locator('details.responsive-contents').first();
+                await d.waitFor({state:'visible'});
+                const summary=d.locator('summary');
+                if(width<=900){
+                  check(!(await d.evaluate(e=>e.open)),'Contents should start closed');
+                  await summary.click();check(await d.evaluate(e=>e.open),'Contents did not open');
+                  const link=d.locator('a[href^="#"]').first();
+                  const hash=await link.getAttribute('href');
+                  await link.click();check(!(await d.evaluate(e=>e.open)),'Contents did not close after selection');
+                  check(new URL(p.url()).hash===hash,'Section navigation failed');
+                  await summary.click();await summary.click();check(!(await d.evaluate(e=>e.open)),'Manual collapse failed');
+                }else{check(await d.evaluate(e=>e.open),'Desktop contents not open');check(await summary.isHidden(),'Desktop summary visible');}
+              });
+              await test('Research wheel enlarged hit targets','/research-writing/',width,async p=>{
+                const markers=p.locator('.wheel-wrap circle.marker');
+                check(await markers.count()>0,'No wheel markers');
+                for(const id of ['hog','school','identity','burn']){
+                  const marker=p.locator('.wheel-wrap circle.marker[data-id="'+id+'"]');
+                  await marker.scrollIntoViewIfNeeded();
+                  const point=await marker.evaluate(e=>{const hit=e.previousElementSibling;if(!hit||hit.getAttribute('r')!=='20')throw Error('Missing enlarged target');const pt=e.ownerSVGElement.createSVGPoint();pt.x=Number(e.getAttribute('cx'))+14;pt.y=Number(e.getAttribute('cy'));const xy=pt.matrixTransform(e.getScreenCTM());if(document.elementFromPoint(xy.x,xy.y)!==hit)throw Error('Enlarged target obstructed');return {x:xy.x,y:xy.y}});
+                  await p.mouse.click(point.x,point.y);
+                  check(await marker.evaluate(e=>e.classList.contains('selected')),'Off-center click did not select '+id);
+                }
+              });
+            }
+            for(const {route} of JSON.parse(fs.readFileSync('migration-manifest.json','utf8'))){
+              await test('Local downloads and section targets '+route,route,1440,async p=>{
+                const links=await p.locator('a[href]').evaluateAll(es=>es.map(e=>e.getAttribute('href')));
+                for(const h of new Set(links.filter(h=>/^\/(artifacts|downloads)\//.test(h)||/^\/portfolio-assets\/.*\.pdf$/.test(h)))){
+                  const r=await p.request.get(base+h);check(r.ok(),'Download HTTP '+r.status()+': '+h);const bytes=await r.body();check(bytes.length>100,'Empty download '+h);check(h.endsWith('.pdf')?bytes.subarray(0,4).toString()==='%PDF':h.endsWith('.xlsx')?bytes.subarray(0,2).toString()==='PK':true,'Invalid file signature '+h);
+                }
+                const missing=await p.locator('.outline a[href^="#"],.restored-outline a[href^="#"]').evaluateAll(es=>es.map(e=>e.hash.slice(1)).filter(id=>id&&!document.getElementById(id)));check(!missing.length,'Missing section targets: '+missing.join(', '));
+              });
+            }
+            for(const slug of ['dominican-republic-haiti','american-canadian-national-identity','hip-hop-american-dream','lyricism-values-socioeconomic-status']){
+              await test('Journal reader '+slug,'/research-writing/'+slug+'/',1440,async p=>{
+                const iframe=p.locator('iframe[src*="issuu"]');check(await iframe.count()===1,'Missing journal iframe');
+                await iframe.scrollIntoViewIfNeeded();await p.waitForTimeout(10000);
+                const frame=await iframe.elementHandle().then(e=>e.contentFrame());check(frame&&!frame.url().startsWith('chrome-error:')&&frame.url()!=='about:blank','Reader failed to load');
+                const body=await frame.locator('body').innerText({timeout:8000});check(!/access denied|page not found|something went wrong/i.test(body),'Reader error message');
+                check(await p.locator('a[href*="jstor.org"]').count()>0,'Missing JSTOR fallback');
+                await p.screenshot({path:'qa/journal-'+slug+'.png'});
+                results.push({name:'Journal observation '+slug,status:'manual-review',url:frame.url(),body:body.slice(0,500)});
+              });
+            }
+          }finally{await browser.close();server.kill();}
+          fs.writeFileSync('qa/functional-results.json',JSON.stringify(results,null,2));
+          console.log(JSON.stringify(results,null,2));
+          if(results.some(r=>r.status==='fail'))process.exitCode=1;
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: portfolio-browser-qa
+          path: qa/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portfolio-build
+          path: |
+            dist/
+            package-lock.json
