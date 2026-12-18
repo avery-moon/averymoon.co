@@ -32,7 +32,8 @@ jobs:
           sudo apt-get install -y -qq librsvg2-bin
           rsvg-convert -w 1200 -h 630 public/og-complexity.svg -o public/og-complexity.png
           for svg in public/social/*.svg; do
-            rsvg-convert -w 1200 -h 630 "$svg" -o "${svg%.svg}.png"
+            [ -f "$svg" ] || continue
+            [ -f "${svg%.svg}.png" ] || rsvg-convert -w 1200 -h 630 "$svg" -o "${svg%.svg}.png"
           done
 
       - name: Build with Astro
