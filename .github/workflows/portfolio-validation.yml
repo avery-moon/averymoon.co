@@ -103,6 +103,64 @@ jobs:
           console.log(JSON.stringify(results.filter(r=>r.status!==200||r.overflow||r.errors.length||r.brokenImages?.length||r.brokenLinks?.length),null,2));
           console.log('Browser checks:',results.length);
           JS
+      - name: Functional browser QA
+        if: success() || failure()
+        run: |
+          mkdir -p qa
+          node --input-type=module <<'JS'
+          import {chromium} from 'playwright';
+          import fs from 'node:fs';
+          import {spawn} from 'node:child_process';
+          const server=spawn('python',['-m','http.server','4174','--directory','dist'],{stdio:'ignore'});
+          const browser=await chromium.launch({args:['--no-sandbox']});
+          const base='http://localhost:4174', results=[];
+          async function test(name,route,width,fn){
+            const page=await browser.newPage({viewport:{width,height:900}});
+            const errors=[];page.on('pageerror',e=>errors.push(e.message));
+            try{await page.goto(base+route,{waitUntil:'domcontentloaded'});await fn(page);if(errors.length)throw Error(errors.join('; '));results.push({name,width,status:'pass'});}
+            catch(e){results.push({name,width,status:'fail',error:e.message});}
+            finally{await page.close();}
+          }
+          const check=(v,msg)=>{if(!v)throw Error(msg)};
+          const click=async(p,s)=>{await p.locator(s).first().click({timeout:5000});};
+          const pressed=async(p,s)=>{await click(p,s);check(await p.locator(s).first().getAttribute('aria-pressed')==='true','Selection not activated: '+s)};
+          try{
+            await new Promise(r=>setTimeout(r,1200));
+            for(const width of [390,768,1440]){
+              await test('Work system selector','/built-systems/',width,async p=>{for(let i=0;i<6;i++)await pressed(p,'button[data-index="'+i+'"]')});
+              await test('Research categories','/research-writing/',width,async p=>{for(const c of ['Geography','Culture','All','Environment']){const s='button[data-cat="'+c+'"]';await click(p,s);check(await p.locator(s).evaluate(e=>e.classList.contains('active')),'Category not active')}});
+              await test('Workforce lookup and slider','/built-systems/workforce-capability-planning/',width,async p=>{for(const m of ['skill','transcript','employee'])await pressed(p,'button[data-lookup="'+m+'"]');await p.locator('#compareSlider').fill('80');check(await p.locator('#compareSlider').inputValue()==='80','Slider not updated')});
+              await test('Language switching','/built-systems/multilingual-visual-guides/',width,async p=>{for(const m of ['fr','ht','es'])await pressed(p,'#'+m)});
+              await test('Curriculum page turning','/selected-projects/latino-family-center/',width,async p=>{await click(p,'button[data-season="1"]');await click(p,'#booknext');await click(p,'#bookprev')});
+              await test('Rainier controls','/research-writing/mount-rainier-wildflowers/',width,async p=>{await click(p,'button[data-period="2013-2019"]');check(await p.locator('button[data-period="2013-2019"]').evaluate(e=>e.classList.contains('active')),'Period not active');await p.locator('#showTrend').uncheck();await p.locator('#showTrend').check()});
+              await test('Essay text size','/research-writing/class-belonging-american-dream/',width,async p=>{await pressed(p,'#size');await click(p,'#size');check(await p.locator('#size').getAttribute('aria-pressed')==='false','Size not reset')});
+              await test('Bootcamp exercise','/built-systems/operational-quality-bootcamps/',width,async p=>{for(let i=1;i>=0;i--)await pressed(p,'button[onclick="window.selectExercise('+i+')"]')});
+            }
+            for(const {route} of JSON.parse(fs.readFileSync('migration-manifest.json','utf8'))){
+              await test('Local downloads and section targets '+route,route,1440,async p=>{
+                const links=await p.locator('a[href]').evaluateAll(es=>es.map(e=>e.getAttribute('href')));
+                for(const h of new Set(links.filter(h=>/^\/(artifacts|downloads)\//.test(h)||/^\/portfolio-assets\/.*\.pdf$/.test(h)))){
+                  const r=await p.request.get(base+h);check(r.ok(),'Download HTTP '+r.status()+': '+h);const bytes=await r.body();check(bytes.length>100,'Empty download '+h);check(h.endsWith('.pdf')?bytes.subarray(0,4).toString()==='%PDF':h.endsWith('.xlsx')?bytes.subarray(0,2).toString()==='PK':true,'Invalid file signature '+h);
+                }
+                const missing=await p.locator('.outline a[href^="#"],.restored-outline a[href^="#"]').evaluateAll(es=>es.map(e=>e.hash.slice(1)).filter(id=>id&&!document.getElementById(id)));check(!missing.length,'Missing section targets: '+missing.join(', '));
+              });
+            }
+            for(const slug of ['dominican-republic-haiti','american-canadian-national-identity','hip-hop-american-dream','lyricism-values-socioeconomic-status']){
+              await test('Journal reader '+slug,'/research-writing/'+slug+'/',1440,async p=>{
+                const iframe=p.locator('iframe[src*="issuu"]');check(await iframe.count()===1,'Missing journal iframe');
+                await iframe.scrollIntoViewIfNeeded();await p.waitForTimeout(10000);
+                const frame=await iframe.elementHandle().then(e=>e.contentFrame());check(frame&&!frame.url().startsWith('chrome-error:')&&frame.url()!=='about:blank','Reader failed to load');
+                const body=await frame.locator('body').innerText({timeout:8000});check(!/access denied|page not found|something went wrong/i.test(body),'Reader error message');
+                check(await p.locator('a[href*="jstor.org"]').count()>0,'Missing JSTOR fallback');
+                await p.screenshot({path:'qa/journal-'+slug+'.png'});
+                results.push({name:'Journal observation '+slug,status:'manual-review',url:frame.url(),body:body.slice(0,500)});
+              });
+            }
+          }finally{await browser.close();server.kill();}
+          fs.writeFileSync('qa/functional-results.json',JSON.stringify(results,null,2));
+          console.log(JSON.stringify(results,null,2));
+          if(results.some(r=>r.status==='fail'))process.exitCode=1;
+          JS
       - uses: actions/upload-artifact@v4
         if: always()
         with:
